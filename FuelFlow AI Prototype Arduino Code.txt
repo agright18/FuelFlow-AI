@@ -1,0 +1,321 @@
+
+#include <Servo.h>
+
+// =====================================
+//             PIN CONFIGURATION
+// =====================================
+
+const byte inletSensor  = 2;
+const byte outletSensor = 3;
+
+const byte pumpRelay = 6;
+const byte greenLED  = 7;
+const byte redLED    = 8;
+const byte servoPin  = 9;
+const byte buzzerPin = 10;
+
+// =====================================
+//           FLOW SETTINGS
+// =====================================
+
+// Approximate YF-S201 calibration.
+// Calibrate each sensor separately for accuracy.
+
+const float inletCalibration = 7.5;
+const float outletCalibration = 7.5;
+
+// Leakage detection settings
+const float minimumDifference = 0.5;
+const float percentageDifference = 0.20;
+
+const byte faultSamplesRequired = 3;
+
+const unsigned long sampleInterval = 1000;
+
+// =====================================
+//             SERVO SETTINGS
+// =====================================
+
+const int valveOpen = 0;
+const int valveClosed = 90;
+
+Servo valveServo;
+
+// =====================================
+//             VARIABLES
+// =====================================
+
+volatile unsigned long inletPulses = 0;
+volatile unsigned long outletPulses = 0;
+
+unsigned long previousTime = 0;
+
+float inletFlow = 0;
+float outletFlow = 0;
+float flowDifference = 0;
+
+byte faultCounter = 0;
+
+bool leakageDetected = false;
+bool pumpRunning = false;
+
+// =====================================
+//          SENSOR INTERRUPTS
+// =====================================
+
+void inletPulse() {
+  inletPulses++;
+}
+
+void outletPulse() {
+  outletPulses++;
+}
+
+// =====================================
+//              PUMP CONTROL
+// =====================================
+
+// Active-LOW relay:
+// HIGH = OFF
+// LOW  = ON
+
+void stopPump() {
+  digitalWrite(pumpRelay, HIGH);
+  pumpRunning = false;
+}
+
+void startPump() {
+  digitalWrite(pumpRelay, LOW);
+  pumpRunning = true;
+}
+
+// =====================================
+//             NORMAL STATE
+// =====================================
+
+void normalCondition() {
+
+  digitalWrite(greenLED, HIGH);
+  digitalWrite(redLED, LOW);
+
+  noTone(buzzerPin);
+
+  valveServo.write(valveOpen);
+}
+
+// =====================================
+//           LEAKAGE ALERT
+// =====================================
+
+void leakageCondition() {
+
+  Serial.println();
+  Serial.println("!!! FLOWGUARD ALERT !!!");
+  Serial.println("POSSIBLE LEAKAGE DETECTED");
+
+  // Stop water pump
+  stopPump();
+
+  // Activate warning indicators
+  digitalWrite(greenLED, LOW);
+  digitalWrite(redLED, HIGH);
+
+  // Activate buzzer
+  tone(buzzerPin, 2000);
+
+  // Move servo indicator
+  valveServo.write(valveClosed);
+
+  Serial.println("Pump: OFF");
+  Serial.println("Servo indicator: CLOSED");
+  Serial.println("Buzzer: ON");
+  Serial.println("System locked until manual reset.");
+}
+
+// =====================================
+//                 SETUP
+// =====================================
+
+void setup() {
+
+  Serial.begin(9600);
+
+  // Initialize relay in OFF state
+  digitalWrite(pumpRelay, HIGH);
+  pinMode(pumpRelay, OUTPUT);
+
+  pinMode(inletSensor, INPUT_PULLUP);
+  pinMode(outletSensor, INPUT_PULLUP);
+
+  pinMode(greenLED, OUTPUT);
+  pinMode(redLED, OUTPUT);
+  pinMode(buzzerPin, OUTPUT);
+
+  // Attach servo
+  valveServo.attach(servoPin);
+
+  // Attach sensor interrupts
+  attachInterrupt(
+    digitalPinToInterrupt(inletSensor),
+    inletPulse,
+    FALLING
+  );
+
+  attachInterrupt(
+    digitalPinToInterrupt(outletSensor),
+    outletPulse,
+    FALLING
+  );
+
+  // Initial safe state
+  stopPump();
+
+  digitalWrite(greenLED, LOW);
+  digitalWrite(redLED, LOW);
+
+  noTone(buzzerPin);
+
+  valveServo.write(valveOpen);
+
+  Serial.println("================================");
+  Serial.println("       FLOWGUARD SYSTEM");
+  Serial.println("================================");
+
+  Serial.println("Initializing...");
+
+  delay(2000);
+
+  // Start monitoring
+  startPump();
+
+  normalCondition();
+
+  previousTime = millis();
+
+  Serial.println("Monitoring started.");
+}
+
+// =====================================
+//                MAIN LOOP
+// =====================================
+
+void loop() {
+
+  // -------------------------------
+  // MANUAL RESET USING SERIAL
+  // -------------------------------
+
+  if (Serial.available()) {
+
+    char command = Serial.read();
+
+    if ((command == 'R' || command == 'r')
+        && leakageDetected) {
+
+      leakageDetected = false;
+      faultCounter = 0;
+
+      noTone(buzzerPin);
+
+      digitalWrite(redLED, LOW);
+      digitalWrite(greenLED, HIGH);
+
+      valveServo.write(valveOpen);
+
+      startPump();
+
+      Serial.println();
+      Serial.println("SYSTEM RESET");
+      Serial.println("Monitoring restarted.");
+    }
+  }
+
+  // Keep alarm active until reset
+  if (leakageDetected) {
+    return;
+  }
+
+  unsigned long currentTime = millis();
+
+  if (currentTime - previousTime >= sampleInterval) {
+
+    previousTime = currentTime;
+
+    // Copy pulse counts safely
+    noInterrupts();
+
+    unsigned long inletCount = inletPulses;
+    unsigned long outletCount = outletPulses;
+
+    inletPulses = 0;
+    outletPulses = 0;
+
+    interrupts();
+
+    // Calculate flow rates (L/min)
+    inletFlow =
+      inletCount / inletCalibration;
+
+    outletFlow =
+      outletCount / outletCalibration;
+
+    // Positive difference means inlet > outlet
+    flowDifference = inletFlow - outletFlow;
+
+    float allowedDifference =
+      max(minimumDifference,
+          inletFlow * percentageDifference);
+
+    // -------------------------------
+    // SERIAL MONITOR OUTPUT
+    // -------------------------------
+
+    Serial.println("--------------------------------");
+
+    Serial.print("Inlet Flow: ");
+    Serial.print(inletFlow, 2);
+    Serial.println(" L/min");
+
+    Serial.print("Outlet Flow: ");
+    Serial.print(outletFlow, 2);
+    Serial.println(" L/min");
+
+    Serial.print("Flow Difference: ");
+    Serial.print(flowDifference, 2);
+    Serial.println(" L/min");
+
+    Serial.print("Pump Status: ");
+    Serial.println(pumpRunning ? "ON" : "OFF");
+
+    // -------------------------------
+    // LEAKAGE DETECTION
+    // -------------------------------
+
+    if (inletFlow > 0.5 &&
+        flowDifference > allowedDifference) {
+
+      faultCounter++;
+
+      Serial.print("Abnormal readings: ");
+      Serial.println(faultCounter);
+
+    } else {
+
+      faultCounter = 0;
+    }
+
+    // Three consecutive abnormal readings
+    if (faultCounter >= faultSamplesRequired) {
+
+      leakageDetected = true;
+
+      leakageCondition();
+
+    } else {
+
+      normalCondition();
+
+      Serial.println("Status: NORMAL");
+    }
+  }
+}
